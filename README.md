@@ -15,4 +15,7 @@ All the camera handling is in thermal_core.py, one file that needs only numpy an
 
 
 from thermal_core import capture_photo
-capture_photo("photos", colormap="jet", temp_range=(20, 40))
+capture_photo("photos", colormap="jet", temp_range=(20, 40))#
+
+*make sure camera 0 is the thermal camera
+*if errors persist deinstall (if installed) Topview application and drivers from windows
