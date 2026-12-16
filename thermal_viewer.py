@@ -28,6 +28,12 @@ Usage:
     python thermal_viewer.py --range 20 40    (fixed colour range 20-40 C)
     python thermal_viewer.py --demo           (no camera needed)
 
+From your own code:
+    import thermal_viewer
+    thermal_viewer.run(demo=True, range=(20, 40))    # opens the window; options as above
+To read temperatures, draw or save without a window, use thermal_lib.py
+(ThermalCamera, render, save_capture ...); it builds on thermal_core.py.
+
 Control panel on the right of the picture:
     Capture       save PNG + CSV + NPY (temperatures in C) + a JSON file with
                   the calibration that was applied
@@ -62,11 +68,10 @@ Mouse:
     hover        read the temperature under the cursor
     click        pin a measuring spot (up to 6)
     drag         measure a box (min / max / average inside it)
-    right-click  clear spots and box
+    right-click  clear spots and box (on a Mac also Ctrl-click)
     wheel over the colour scale: upper half moves the top, lower half the bottom
 """
 import argparse
-import json
 import math
 import os
 import re
@@ -76,34 +81,23 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 import cv2
-import numpy as np
 
-# camera, decoding and calibration live in thermal_core.py (usable on its own)
+# camera, decoding and calibration live in thermal_core.py; drawing, measuring
+# and saving in thermal_lib.py (both usable on their own, without this window)
 from thermal_core import (CAL_REAL_LIMITS, CAL_WARN_ERROR, IMG_ROWS, IS_WIN, W,
                           Calibration, Grabber, Sampler, SourceError, decode,
                           list_devices, open_source, orient, spot)
+from thermal_lib import (BAR_W, CAL_FILE, COLORMAPS, MIN_SPAN, Recorder, box_cells,
+                         label, render, save_capture, unique_base)
 
+IS_MAC = sys.platform == "darwin"
+MONO = "Consolas" if IS_WIN else "Menlo" if IS_MAC else "DejaVu Sans Mono"
 MAX_PINS = 6
-BAR_W = 84                       # width of the colour-scale strip
 PANEL_W = 330                    # room kept for the control panel when choosing the zoom
 RANGE_PRESETS = [("Room", 15, 35), ("Skin", 25, 40), ("Hot", 20, 120)]
-MIN_SPAN = 0.5                   # smallest colour range in C (avoids amplifying noise)
 RANGE_STEP = 1.0                 # C per key press when adjusting the range
 WHEEL_STEP = 0.5                 # C per mouse-wheel notch on the colour scale
 AVG_ALPHA = 0.25                 # weight of the newest frame when averaging
-CAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "thermal_calibration.json")
-
-FONT = cv2.FONT_HERSHEY_SIMPLEX
-
-COLORMAPS = [
-    ("Inferno", cv2.COLORMAP_INFERNO),
-    ("Jet", cv2.COLORMAP_JET),
-    ("Hot", cv2.COLORMAP_HOT),
-    ("Magma", cv2.COLORMAP_MAGMA),
-    ("Turbo", cv2.COLORMAP_TURBO),
-    ("Rainbow", cv2.COLORMAP_RAINBOW),
-    ("Bone", cv2.COLORMAP_BONE),
-]
 
 HELP_LINES = [
     "q/Esc quit        ? help",
@@ -123,100 +117,9 @@ HELP_LINES = [
 ]
 
 
-
 def parse_numbers(text):
     """Numbers in typed text; a comma counts as decimal point ("36,5")."""
     return [float(n.replace(",", ".")) for n in re.findall(r"-?\d+(?:[.,]\d+)?", text)]
-
-
-# --------------------------------------------------------------------------
-# Drawing helpers
-# --------------------------------------------------------------------------
-def fmt(c):
-    """Temperatures are always shown in degrees Celsius."""
-    return f"{c:.1f}°C"
-
-
-def text_width(text, scale):
-    """Pixel width of text drawn by put_text (which draws ° as a small circle)."""
-    w = 0
-    parts = text.split("°")
-    for i, part in enumerate(parts):
-        if part:
-            w += cv2.getTextSize(part, FONT, scale, 1)[0][0]
-        if i < len(parts) - 1:
-            w += 2 * max(2, round(scale * 4)) + 2
-    return w
-
-
-def put_text(img, text, org, scale, color, thick):
-    """cv2.putText, but with a real degree sign (Hershey fonts have none)."""
-    x, y = org
-    parts = text.split("°")
-    for i, part in enumerate(parts):
-        if part:
-            cv2.putText(img, part, (x, y), FONT, scale, color, thick, cv2.LINE_AA)
-            x += cv2.getTextSize(part, FONT, scale, 1)[0][0]
-        if i < len(parts) - 1:
-            r = max(2, round(scale * 4))
-            cv2.circle(img, (x + r + 1, y - round(scale * 22) + r), r, color,
-                       max(1, thick - 1), cv2.LINE_AA)
-            x += 2 * r + 2
-
-
-def label(img, text, org, scale=0.5, color=(255, 255, 255)):
-    # Black outline from shifted copies: a thicker stroke would be wider than
-    # the text on top of it in newer OpenCV versions.
-    x, y = org
-    for dx, dy in ((-1, -1), (1, -1), (-1, 1), (1, 1), (-1, 0), (1, 0), (0, -1), (0, 1)):
-        put_text(img, text, (x + dx, y + dy), scale, (0, 0, 0), 1)
-    put_text(img, text, org, scale, color, 1)
-
-
-def marker(img, pt, color, text):
-    x, y = pt
-    cv2.drawMarker(img, (x, y), (0, 0, 0), cv2.MARKER_CROSS, 16, 3)
-    cv2.drawMarker(img, (x, y), color, cv2.MARKER_CROSS, 14, 1)
-    tw = text_width(text, 0.45)
-    tx = min(x + 8, img.shape[1] - tw - 4)
-    ty = max(y - 8, 15)
-    label(img, text, (tx, ty), 0.45, color)
-
-
-def colour_bar(height, lo, hi, cmap, locked):
-    bar = np.zeros((height, BAR_W, 3), np.uint8)
-    top, bottom = 24, height - 24
-    grad = np.linspace(255, 0, bottom - top).astype(np.uint8)[:, None]
-    strip = cv2.applyColorMap(np.repeat(grad, 16, axis=1), cmap)
-    bar[top:bottom, 6:22] = strip
-    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-        y = int(top + frac * (bottom - top - 1))
-        cv2.line(bar, (22, y), (27, y), (200, 200, 200), 1)
-        label(bar, fmt(hi - frac * (hi - lo)), (29, y + 4), 0.38)
-    label(bar, "FIXED" if locked else "auto", (8, 16), 0.4,
-          (0, 200, 255) if locked else (180, 180, 180))
-    return bar
-
-
-def help_box(img):
-    x0, y0, lh = 12, 60, 20
-    w = 340
-    h = lh * len(HELP_LINES) + 14
-    roi = img[y0:y0 + h, x0:x0 + w]
-    roi[:] = (roi * 0.35).astype(np.uint8)
-    for i, line in enumerate(HELP_LINES):
-        label(img, line, (x0 + 10, y0 + 20 + i * lh), 0.45)
-
-
-def unique_base(outdir):
-    """outdir/thermal_<timestamp>, with a suffix if that name is already taken."""
-    base = os.path.join(outdir, "thermal_" + time.strftime("%Y%m%d-%H%M%S"))
-    cand, n = base, 1
-    while any(f.startswith(os.path.basename(cand)) for f in os.listdir(outdir)):
-        n += 1
-        cand = f"{base}-{n}"
-    return cand
-
 
 
 # --------------------------------------------------------------------------
@@ -234,13 +137,12 @@ class App:
         self.auto_range = [0.0, 1.0]     # the current frame's min/max
         self.rot, self.mirror, self.avg = 0, False, None
         self.show_help = False
-        self.writer, self.writer_size, self.rec_path = None, None, None
+        self.rec = None                  # thermal_lib.Recorder while recording
         # mouse state; positions of spots/box are stored as fractions of the image
         self.pos, self.drag, self.pins, self.box = None, None, [], None
         self.disp = (1, 1)
         self.seq, self.last_frame = 0, time.monotonic()
         self.temps = self.canvas = self.clean = self.photo = None
-        self.t_min = self.t_max = 0.0
         # recent camera readings of the calibration target: (time, camera C)
         self.sampler, self.sample_key = Sampler(), None
         self.message_until = 0.0
@@ -266,8 +168,12 @@ class App:
         self.image.bind("<Leave>", lambda e: setattr(self, "pos", None))
         self.image.bind("<ButtonPress-1>", self.on_press)
         self.image.bind("<ButtonRelease-1>", self.on_release)
-        self.image.bind("<ButtonPress-3>", self.on_right)
+        # right button: 3 on Windows / Linux, 2 on a Mac, where Ctrl-click also counts
+        for seq in ("<ButtonPress-2>", "<ButtonPress-3>", "<Control-ButtonPress-1>"):
+            self.image.bind(seq, self.on_right)
         self.image.bind("<MouseWheel>", self.on_wheel)
+        self.image.bind("<Button-4>", lambda e: self.on_wheel(e, +1))    # Linux wheel
+        self.image.bind("<Button-5>", lambda e: self.on_wheel(e, -1))
 
         panel = ttk.Frame(root, padding=10)
         panel.grid(row=0, column=1, sticky="ns")
@@ -280,7 +186,7 @@ class App:
         # temperatures
         f = section("Temperature")
         self.read_var = tk.StringVar(value="Waiting for the camera ...")
-        ttk.Label(f, textvariable=self.read_var, font=("Consolas", 11),
+        ttk.Label(f, textvariable=self.read_var, font=(MONO, 11),
                   justify="left").pack(anchor="w")
 
         # capture / record
@@ -352,7 +258,7 @@ class App:
         ttk.Label(row, text="°C").pack(side="left", padx=(3, 8))
         ttk.Button(row, text="Calibrate", command=self.calibrate).pack(side="left")
         # the points measured so far, and how far each lies from the fit
-        mono = ("Consolas", 9)
+        mono = (MONO, 9 if IS_WIN else 10)
         ttk.Label(f, text=" camera     real   error", font=mono,
                   foreground="#666").pack(anchor="w", pady=(6, 0))
         row = ttk.Frame(f)
@@ -496,17 +402,11 @@ class App:
         self.refresh_cal()
         self.say(f"Point removed. {self.cal.describe()}")
 
-    def box_cells(self, sh, sw):
-        """Rows r0:r1 and columns c0:c1 of the measuring box in a sh x sw array."""
-        u0, v0, u1, v1 = self.box
-        r0, c0 = int(v0 * sh), int(u0 * sw)
-        return r0, max(r0 + 1, math.ceil(v1 * sh)), c0, max(c0 + 1, math.ceil(u1 * sw))
-
     def sample_target(self, cam):
         """Remember the newest camera reading of the calibration target: the
         measuring box if there is one, otherwise the 5x5 pixels under the centre
         cross. `cam` is the newest frame's camera temperatures, as displayed."""
-        box = self.box_cells(*cam.shape) if self.box else None
+        box = box_cells(self.box, *cam.shape) if self.box else None
         key = (self.box, self.rot, self.mirror)
         if key != self.sample_key:          # a new target: start averaging afresh
             self.sample_key = key
@@ -545,43 +445,38 @@ class App:
     def capture(self):
         if self.temps is None:
             return
-        base = unique_base(self.args.outdir)
-        cv2.imwrite(base + ".png", self.canvas)
-        cv2.imwrite(base + "_clean.png", self.clean)
-        np.savetxt(base + "_celsius.csv", self.temps, fmt="%.2f", delimiter=",")
-        np.save(base + "_celsius.npy", self.temps)
         # what was done to the camera's values, so the data can be traced or redone
-        meta = {"time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "formula": "celsius = gain * camera + offset + extra_offset + run_offset",
+        info = {"formula": "celsius = gain * camera + offset + extra_offset + run_offset",
                 "calibration": self.cal.as_dict(), "run_offset": self.args.offset,
                 "averaging": bool(self.averaging.get()),
-                "rotation_deg": self.rot * 90, "mirror": self.mirror,
-                "min": self.t_min, "max": self.t_max, "mean": float(self.temps.mean())}
-        with open(base + "_info.json", "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2)
+                "rotation_deg": self.rot * 90, "mirror": self.mirror}
+        try:
+            base = save_capture(self.args.outdir, self.temps, self.canvas, self.clean, info)
+        except OSError as e:                 # folder gone, disk full, no permission ...
+            self.say(f"Could not save the capture: {e}", 8, "#b00020")
+            return
         self.say(f"Captured {os.path.basename(base)}  (.png, _clean.png, _celsius.csv, "
                  f"_celsius.npy, _info.json) in {os.path.abspath(self.args.outdir)}", 6)
 
     def toggle_record(self):
-        if self.writer is None:
+        if self.rec is None:
             if self.canvas is None:
                 return
-            self.rec_path = unique_base(self.args.outdir) + ".mp4"
-            self.writer_size = (self.canvas.shape[1], self.canvas.shape[0])
             rate = self.grab.fps if self.grab.fps > 1 else float(self.args.fps or 25)
-            writer = cv2.VideoWriter(self.rec_path, cv2.VideoWriter_fourcc(*"mp4v"),
-                                     rate, self.writer_size)
-            if not writer.isOpened():
+            try:
+                os.makedirs(self.args.outdir, exist_ok=True)
+                self.rec = Recorder(unique_base(self.args.outdir) + ".mp4", rate,
+                                    (self.canvas.shape[1], self.canvas.shape[0]))
+            except OSError:
                 self.say("Could not start recording.", 4, "#b00020")
                 return
-            self.writer = writer
             self.rec_btn.configure(text="Stop recording  (R)")
-            self.say(f"Recording to {os.path.basename(self.rec_path)}")
+            self.say(f"Recording to {os.path.basename(self.rec.path)}")
         else:
-            self.writer.release()
-            self.writer = None
+            self.rec.close()
             self.rec_btn.configure(text="Record video  (R)")
-            self.say(f"Saved {os.path.basename(self.rec_path)}")
+            self.say(f"Saved {os.path.basename(self.rec.path)}")
+            self.rec = None
 
     # ---- mouse and keys ---------------------------------------------------
     def clamp(self, e):
@@ -614,10 +509,10 @@ class App:
     def on_right(self, e):
         self.pins, self.box = [], None
 
-    def on_wheel(self, e):
+    def on_wheel(self, e, delta=None):
         w, h = self.disp
         if e.x >= w and not self.use_camera.get():      # over the colour scale
-            step = WHEEL_STEP if e.delta > 0 else -WHEEL_STEP
+            step = WHEEL_STEP if (e.delta if delta is None else delta) > 0 else -WHEEL_STEP
             if e.y < h / 2:
                 self.adjust_range(0, step)
             else:
@@ -674,8 +569,13 @@ class App:
             self.root.after(5, self.tick)
             return
         raw, self.seq = got
+        try:
+            frame = decode(raw)
+        except ValueError:                   # a damaged frame: wait for the next one
+            self.root.after(5, self.tick)
+            return
         self.last_frame = time.monotonic()
-        self.render(raw)
+        self.render(*frame)
         self.root.after(5, self.tick)
 
     def fail(self, text):
@@ -684,8 +584,7 @@ class App:
         self.message_until = float("inf")
         messagebox.showerror("Thermal camera", text)
 
-    def render(self, raw):
-        image, cam_temps = decode(raw)
+    def render(self, image, cam_temps):
         # calibration samples come from the unsmoothed frame, so their spread is honest
         self.sample_target(orient(cam_temps, self.rot, self.mirror))
         if self.averaging.get():
@@ -695,93 +594,21 @@ class App:
         temps = orient(self.cal.apply(cam_temps) + self.args.offset, self.rot, self.mirror)
         image = orient(image, self.rot, self.mirror)
 
-        zoom = self.args.zoom
-        sh, sw = temps.shape
-        disp_w, disp_h = int(image.shape[1] * zoom), int(image.shape[0] * zoom)
-        self.disp = (disp_w, disp_h)
-        to_disp = lambda r, c: (int((c + 0.5) * disp_w / sw), int((r + 0.5) * disp_h / sh))
-        t_max, t_min = float(temps.max()), float(temps.min())
+        r = render(temps, image, zoom=self.args.zoom, colormap=self.palette.get(),
+                   lock=self.lock, use_camera=self.use_camera.get(),
+                   overlay=self.overlay.get(), pins=self.pins, box=self.box,
+                   cursor=self.pos if self.drag is None else None, drag=self.drag,
+                   help_lines=HELP_LINES if self.show_help else None)
+        disp_w = r.size[0]
+        self.disp = r.size
+        t_min, t_max, centre = r.min, r.max, r.centre
         self.auto_range[:] = [t_min, t_max]
-        mr, mc = sh // 2, sw // 2
-        centre = float(temps[mr - 2:mr + 3, mc - 2:mc + 3].mean())
-        cmap = self.cmap()
-        use_camera = self.use_camera.get()
+        self.temps, self.canvas, self.clean = temps, r.canvas, r.clean
 
-        # colourised, upscaled image
-        lo, hi = self.lock or (t_min, t_max)
-        if hi - lo < MIN_SPAN:
-            mid = (hi + lo) / 2
-            lo, hi = mid - MIN_SPAN / 2, mid + MIN_SPAN / 2
-        if use_camera:
-            gray = cv2.resize(image, (disp_w, disp_h), interpolation=cv2.INTER_CUBIC)
-        else:
-            big = cv2.resize(temps, (disp_w, disp_h), interpolation=cv2.INTER_CUBIC)
-            gray = np.clip((big - lo) * (255.0 / (hi - lo)), 0, 255).astype(np.uint8)
-        view = cv2.applyColorMap(gray, cmap)
-        clean = view.copy()
-
-        if self.overlay.get():
-            # hottest and coldest spots, and the centre cross
-            hr, hc = np.unravel_index(np.argmax(temps), temps.shape)
-            cr, cc = np.unravel_index(np.argmin(temps), temps.shape)
-            marker(view, to_disp(hr, hc), (0, 0, 255), fmt(t_max))
-            marker(view, to_disp(cr, cc), (255, 128, 0), fmt(t_min))
-            marker(view, (disp_w // 2, disp_h // 2), (255, 255, 255), fmt(centre))
-
-            # pinned spots
-            for i, (u, v) in enumerate(self.pins, 1):
-                r, c = min(int(v * sh), sh - 1), min(int(u * sw), sw - 1)
-                marker(view, (int(u * disp_w), int(v * disp_h)), (0, 255, 0),
-                       f"{i}: {fmt(temps[r, c])}")
-
-            # measuring box
-            if self.box:
-                u0, v0, u1, v1 = self.box
-                r0, r1, c0, c1 = self.box_cells(sh, sw)
-                region = temps[r0:r1, c0:c1]
-                p0 = (int(u0 * disp_w), int(v0 * disp_h))
-                p1 = (int(u1 * disp_w), int(v1 * disp_h))
-                cv2.rectangle(view, p0, p1, (0, 0, 0), 3)
-                cv2.rectangle(view, p0, p1, (0, 255, 0), 1)
-                br, bc = np.unravel_index(np.argmax(region), region.shape)
-                cv2.drawMarker(view, to_disp(r0 + br, c0 + bc), (0, 0, 255),
-                               cv2.MARKER_TILTED_CROSS, 10, 1)
-                text = (f"max {fmt(region.max())}  min {fmt(region.min())}  "
-                        f"avg {fmt(region.mean())}")
-                ty = p0[1] - 6 if p0[1] > 64 else p1[1] + 16
-                label(view, text, (p0[0] + 2, min(ty, disp_h - 6)), 0.42, (0, 255, 0))
-
-            # box being dragged
-            if self.drag:
-                cv2.rectangle(view, self.drag[0], self.drag[1], (0, 255, 0), 1)
-
-            # temperature under the mouse
-            if self.pos is not None and self.drag is None:
-                mx, my = self.pos
-                if 0 <= mx < disp_w and 0 <= my < disp_h:
-                    r = min(int(my * sh / disp_h), sh - 1)
-                    c = min(int(mx * sw / disp_w), sw - 1)
-                    marker(view, (mx, my), (0, 255, 255), fmt(temps[r, c]))
-
-            label(view, f"Max {fmt(t_max)}  Min {fmt(t_min)}  "
-                        f"Avg {fmt(float(temps.mean()))}", (10, 20))
-            if self.show_help:
-                help_box(view)
-
-        canvas = view
-        if not use_camera:
-            bar = colour_bar(disp_h, lo, hi, cmap, self.lock is not None)
-            canvas = np.hstack([view, bar])
-        self.temps, self.canvas, self.clean = temps, canvas, clean
-        self.t_min, self.t_max = t_min, t_max
-
-        shown = canvas
-        if self.writer is not None:
-            frame = canvas
-            if (frame.shape[1], frame.shape[0]) != self.writer_size:
-                frame = cv2.resize(frame, self.writer_size)
-            self.writer.write(frame)
-            shown = canvas.copy()
+        shown = r.canvas
+        if self.rec is not None:
+            self.rec.write(r.canvas)
+            shown = r.canvas.copy()
             cv2.circle(shown, (disp_w - 18, 18), 7, (0, 0, 255), -1)
             label(shown, "REC", (disp_w - 58, 23), 0.45, (0, 0, 255))
 
@@ -795,7 +622,7 @@ class App:
         self.read_var.set(f"Centre  {centre:6.1f} °C\n"
                           f"Max     {t_max:6.1f} °C\n"
                           f"Min     {t_min:6.1f} °C\n"
-                          f"Average {float(temps.mean()):6.1f} °C\n"
+                          f"Average {r.mean:6.1f} °C\n"
                           f"{self.grab.fps:.0f} frames per second")
         if self.lock is None:
             if self.locked.get():
@@ -810,9 +637,9 @@ class App:
         if self.closed:
             return
         self.closed = True
-        if self.writer is not None:
-            self.writer.release()
-            print(f"Saved {self.rec_path}")
+        if self.rec is not None:
+            self.rec.close()
+            print(f"Saved {self.rec.path}")
         self.grab.stop()
         try:
             self.root.destroy()
@@ -823,14 +650,14 @@ class App:
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
-def main():
+def build_parser():
     p = argparse.ArgumentParser(description="Topdon TC002C Duo thermal viewer")
     p.add_argument("--device", default=None,
-                   help="camera index, 'auto' (find the thermal camera; default on "
-                        "Windows/Linux), or on Windows with ffmpeg a DirectShow name")
+                   help="camera index, 'auto' (find the thermal camera; the default), "
+                        "or with ffmpeg a camera name")
     p.add_argument("--list-devices", action="store_true", help="list cameras and exit")
     p.add_argument("--fps", default=None,
-                   help="frame rate to request (default: 25; the camera's own on Windows+ffmpeg)")
+                   help="frame rate to request (default: 25 on macOS, else the camera's own)")
     p.add_argument("--zoom", type=float, default=None,
                    help="picture scale factor (default: as large as fits the screen, up to 2)")
     p.add_argument("--backend", choices=["auto", "ffmpeg", "opencv"], default="auto")
@@ -846,17 +673,30 @@ def main():
                    help="show the camera's uncorrected values")
     p.add_argument("--outdir", default=".", help="folder for snapshots and recordings")
     p.add_argument("--demo", action="store_true", help="synthetic frames, no camera needed")
-    args = p.parse_args()
+    return p
 
+
+def run(**options):
+    """Open the viewer window and return when it is closed. Options are the
+    command-line options with underscores, e.g.
+        run(demo=True, range=(20, 40), colormap="Turbo", outdir="shots", no_calibration=True)
+    Raises SourceError if the camera cannot be opened."""
+    args = build_parser().parse_args([])
+    for key, value in options.items():
+        if not hasattr(args, key):
+            raise TypeError(f"run() has no option {key!r}; options: " + ", ".join(vars(args)))
+        setattr(args, key, value)
+    _run(args, exit_on_error=False)
+
+
+def _run(args, exit_on_error):
     if args.list_devices:
-        try:
-            list_devices()
-        except SourceError as e:
-            sys.exit(f"Error: {e}")
+        list_devices()
         return
-
     if args.colormap.lower() not in [n.lower() for n, _ in COLORMAPS]:
-        p.error(f"unknown colormap {args.colormap!r}")
+        raise ValueError(f"unknown colormap {args.colormap!r}")
+    if args.zoom is not None and args.zoom <= 0:
+        raise ValueError("zoom must be greater than 0")
 
     cal = Calibration(None if args.no_calibration else CAL_FILE)
 
@@ -875,7 +715,10 @@ def main():
     except SourceError as e:
         print(f"Error: {e}")
         messagebox.showerror("Thermal camera not found", str(e))
-        sys.exit(1)
+        root.destroy()
+        if exit_on_error:
+            sys.exit(1)
+        raise
 
     if args.zoom is None:         # as large as fits next to the panel, in steps of 0.25
         fit = min(2.0, (root.winfo_screenwidth() - BAR_W - PANEL_W) / W,
@@ -891,6 +734,15 @@ def main():
         pass
     finally:
         app.close()
+
+
+def main():
+    p = build_parser()
+    args = p.parse_args()
+    try:
+        _run(args, exit_on_error=True)
+    except (SourceError, ValueError) as e:      # list-devices failure, bad colormap / zoom
+        p.exit(2, f"Error: {e}\n")
 
 
 if __name__ == "__main__":
